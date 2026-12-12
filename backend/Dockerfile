@@ -12,9 +12,10 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Presidio loads this model when validating answers. Install it while building
-# so the unprivileged API can validate its first request offline.
-RUN PIP_NO_CACHE_DIR=1 python -m spacy download en_core_web_lg
+# Install the configured Presidio model so the API can validate its first request offline.
+ARG PRESIDIO_SPACY_MODEL=en_core_web_lg
+ENV PRESIDIO_SPACY_MODEL=${PRESIDIO_SPACY_MODEL}
+RUN PIP_NO_CACHE_DIR=1 python -m spacy download "${PRESIDIO_SPACY_MODEL}"
 
 COPY . .
 

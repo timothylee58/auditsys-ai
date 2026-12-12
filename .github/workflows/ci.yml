@@ -30,6 +30,7 @@ jobs:
       - run: pip install -e ./backend[dev]
       - run: ruff check backend
       - run: pytest backend/app/tests
+      - run: python backend/scripts/verify_audit_chain.py --self-test
       - uses: supabase/setup-cli@v1
         with:
           version: 2.122.1
