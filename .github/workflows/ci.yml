@@ -40,7 +40,7 @@ jobs:
           set -a
           eval "$(supabase status -o env)"
           AUDITSYS_REVIEW_INTEGRATION=1 PYTHONPATH=backend pytest backend/tests/test_review_boundary.py
-      - name: Verify grounded citations and evidence isolation in a signed-in live evaluation
+      - name: Require full expected-page coverage in a signed-in live evaluation
         run: |
           set -a
           eval "$(supabase status -o env)"

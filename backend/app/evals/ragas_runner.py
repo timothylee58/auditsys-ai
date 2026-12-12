@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ ML_DIR = Path(os.environ.get("AUDITSYS_ML_DIR", REPO_ROOT / "ml"))
 DEFAULT_CONFIG_PATH = ML_DIR / "evals" / "ragas_config.yaml"
 DEFAULT_DATASET_PATH = ML_DIR / "golden_datasets" / "financial_qa_v1.json"
 TABLE = "eval_results"
+EXPECTED_PAGE_COVERAGE = "expected_page_coverage"
 
 
 @dataclass
@@ -60,9 +62,32 @@ def _load_config(config_path: Path) -> dict[str, Any]:
         return yaml.safe_load(f)
 
 
-def _load_dataset(dataset_path: Path) -> list[dict[str, Any]]:
+def _load_dataset(dataset_path: Path) -> dict[str, Any]:
     with open(dataset_path) as f:
-        return json.load(f)["items"]
+        return json.load(f)
+
+
+def _validate_page_expectations(dataset: dict[str, Any]) -> None:
+    digest = dataset.get("expected_document_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Expected-page scoring requires a lowercase expected_document_sha256")
+    for item in dataset["items"]:
+        page = item.get("expected_page")
+        if type(page) is not int or page < 1:
+            raise ValueError(f"Expected a positive integer expected_page for {item['id']}")
+
+
+def _resolve_expected_document(user_id: str, digest: str) -> str | None:
+    result = (
+        get_supabase().table("documents")
+        .select("id")
+        .eq("uploaded_by", user_id)
+        .eq("content_hash", digest)
+        .eq("status", "indexed")
+        .limit(1)
+        .execute()
+    )
+    return result.data[0]["id"] if result.data else None
 
 
 async def _collect_rows(
@@ -89,6 +114,7 @@ async def _collect_rows(
             row.update(
                 answer=result["answer"],
                 contexts=contexts,
+                refused=result.get("status") == "refused",
                 cited_sources=[
                     {"document_id": citation["document_id"], "page_number": citation.get("page_number")}
                     for citation in result.get("citations", [])
@@ -207,11 +233,22 @@ async def run_eval_suite(
     config = _load_config(config_path)
     baseline_key = "baselines" if scoring_method == "ragas" else "live_baselines"
     baselines: dict[str, float] = config.get(baseline_key, {})
-    items = _load_dataset(dataset_path)
+    dataset = _load_dataset(dataset_path)
+    items = dataset["items"]
     min_samples = config.get("dataset", {}).get("min_samples") or 1
     if not items or len(items) < min_samples:
         raise ValueError(
             f"Dataset {dataset_path} has {len(items)} samples, below min_samples={min_samples}"
+        )
+
+    score_pages = use_live_agent and (
+        EXPECTED_PAGE_COVERAGE in baselines or "expected_document_sha256" in dataset
+    )
+    expected_document_id = None
+    if score_pages:
+        _validate_page_expectations(dataset)
+        expected_document_id = await asyncio.to_thread(
+            _resolve_expected_document, user_id, dataset["expected_document_sha256"]
         )
 
     run_id = run_id or str(uuid.uuid4())
@@ -229,12 +266,28 @@ async def run_eval_suite(
     rows = await _collect_rows(items, user_id=user_id, audit_grade=audit_grade)
     if use_live_agent:
         scored = await azure_rubric.score_rows(rows)
-        for scores, row in zip(scored["per_question"], rows, strict=True):
+        for scores, row, item in zip(scored["per_question"], rows, items, strict=True):
             scores.update(
                 context_count=row["context_count"],
                 citation_count=len(row["cited_sources"]),
                 cited_sources=row["cited_sources"],
             )
+            if score_pages:
+                expected_page = item["expected_page"]
+                hit = expected_document_id is not None and not row["refused"] and any(
+                    source["document_id"] == expected_document_id
+                    and type(source["page_number"]) is int
+                    and source["page_number"] == expected_page
+                    for source in row["cited_sources"]
+                )
+                scores.update(
+                    expected_document_id=expected_document_id,
+                    expected_page=expected_page,
+                    expected_page_hit=hit,
+                )
+        if score_pages:
+            hits = sum(scores["expected_page_hit"] for scores in scored["per_question"])
+            scored["summary"][EXPECTED_PAGE_COVERAGE] = hits / len(items)
     else:
         scored = await asyncio.to_thread(_score_with_ragas, rows, list(baselines))
     summary = scored["summary"]

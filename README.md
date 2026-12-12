@@ -39,7 +39,7 @@ Build the staging API image from the repository root with `docker build -f backe
 
 ## Live evaluation
 
-Index documents under the Supabase user whose retrieval you want to evaluate. To start a run through the API, sign in as that user and include their UUID in the API's `ADMIN_USER_IDS` setting. Send their bearer token with `POST /evals/run`, poll `GET /evals/run/{job_id}`, and read the completed record at `GET /evals/results/{job_id}`.
+Upload [the benchmark financial report](ml/golden_datasets/amber-finch-financial-qa-v1.pdf) through Documents under the Supabase user whose retrieval you want to evaluate. Wait for indexing to finish. To start a run through the API, sign in as that user and include their UUID in the API's `ADMIN_USER_IDS` setting. Send their bearer token with `POST /evals/run`, poll `GET /evals/run/{job_id}`, and read the completed record at `GET /evals/results/{job_id}`.
 
 With the backend environment configured, an operator can also set `SUPABASE_USER_ID` to the evidence owner's UUID and run the suite from the repository root.
 
@@ -47,7 +47,18 @@ With the backend environment configured, an operator can also set `SUPABASE_USER
 python backend/scripts/run_evals.py --live --user-id "$SUPABASE_USER_ID"
 ```
 
-Each live run generates fresh answers with the configured RAG pipeline and grades them against retrieved evidence and the dataset references. Results include the pipeline, scorer, per-question evidence counts, and aggregate scores. The default live scorer, `azure-rubric-v1`, uses Azure OpenAI. Its `passed` field is null until thresholds are calibrated in `live_baselines`. To score stored fixtures with RAGAS, install the backend's `evals` extra and run the CLI without arguments.
+Each live run generates fresh answers with the configured RAG pipeline. Its saved `passed` value is true only when every score meets its floor. A score below its floor produces a completed result with `passed=false`. The CLI also exits unsuccessfully for that result. To score stored fixtures with RAGAS, install the backend's `evals` extra and run the CLI without arguments.
+
+| Live metric | Initial floor | Calibration evidence |
+| --- | ---: | --- |
+| Faithfulness | 0.95 | 1.00 in both staging runs |
+| Answer relevancy | 0.95 | 1.00 in both staging runs |
+| Context recall | 0.90 | 0.9375 and 0.95 |
+| Expected-page citation coverage | 1.00 | All 20 expected pages verified after the citation fix |
+
+The initial Azure rubric floors use the next lower five-percentage-point increment below the lower observed mean. The two calibration runs were `256799c5-c062-4c6d-b807-5b8b00c089ff` and `dfdd63e2-cb36-494b-a180-aa4a0e14ee75`, both using `azure-rubric-v1`, the legacy RAG pipeline, and the same 20 synthetic evidence passages. These are regression thresholds for this benchmark.
+
+Expected-page coverage is computed directly from the returned citations. Each question earns one hit when any citation names its annotated page in the indexed benchmark PDF owned by the caller. The runner identifies the PDF by its SHA-256. A missing benchmark, an abstention, or a citation to the same page in another document earns zero credit for the affected questions. All 20 questions count in the denominator. The result stores the per-question matches and the floors used for that run.
 
 ## Azure Deployment
 

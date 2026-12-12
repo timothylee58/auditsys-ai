@@ -18,6 +18,7 @@ interface EvalRun {
   pipeline: string | null;
   scoring_method: string | null;
   scores: Record<string, number> | null;
+  baselines: Record<string, number> | null;
   passed: boolean | null;
 }
 
@@ -26,7 +27,10 @@ const METRIC_LABELS: Record<string, string> = {
   answer_relevancy: "Answer relevancy",
   context_recall: "Context recall",
   context_precision: "Context precision",
+  expected_page_coverage: "Expected-page citation coverage",
 };
+
+const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 2 });
 
 export default function EvalsPage() {
   const [runs, setRuns] = useState<EvalRun[]>([]);
@@ -86,6 +90,9 @@ export default function EvalsPage() {
 
   const completed = runs.filter((run) => run.status === "completed");
   const latest = completed[0];
+  const metricKeys = latest?.scores
+    ? Object.keys(latest.scores)
+    : Object.keys(METRIC_LABELS).filter((key) => latest && key in latest);
   const previous = completed.slice(1).find((run) =>
     run.scoring_method === latest.scoring_method && run.mode === latest.mode &&
     run.pipeline === latest.pipeline && run.dataset_name === latest.dataset_name
@@ -107,17 +114,23 @@ export default function EvalsPage() {
 
       {latest ? (
         <div className="mt-8 grid gap-4 md:grid-cols-4">
-          {Object.keys(latest.scores ?? METRIC_LABELS).map((key) => {
+          {metricKeys.map((key) => {
             const label = METRIC_LABELS[key] ?? key.replaceAll("_", " ");
             const score = latest.scores?.[key] ?? latest[key as keyof EvalRun] as number | null;
             const prevScore = previous?.scores?.[key] ?? previous?.[key as keyof EvalRun] as number | null | undefined;
             const trend = score != null && prevScore != null ? score - prevScore : null;
+            const floor = latest.baselines?.[key];
             return (
               <article key={key} className="rounded-md border border-line bg-panel p-6">
                 <p className="text-sm text-zinc-400">{label}</p>
                 <p className="mt-3 font-display text-5xl font-bold text-accent">
-                  {score != null ? `${Math.round(score * 100)}%` : "—"}
+                  {score != null ? percent.format(score) : "—"}
                 </p>
+                {floor != null && score != null && (
+                  <p className="mt-2 text-xs text-zinc-400">
+                    {score >= floor ? "Met" : "Below"} {percent.format(floor)} minimum
+                  </p>
+                )}
                 {trend != null && (
                   <p className={trend >= 0 ? "mt-2 text-xs text-accent" : "mt-2 text-xs text-red-400"}>
                     {trend >= 0 ? "▲" : "▼"} {Math.abs(Math.round(trend * 100))}pt vs last run

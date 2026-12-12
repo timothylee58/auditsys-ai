@@ -11,4 +11,5 @@
 !ml/evals/ragas_config.yaml
 !ml/golden_datasets/
 !ml/golden_datasets/financial_qa_v1.json
+!ml/golden_datasets/amber-finch-financial-qa-v1.pdf
 **/__pycache__/

@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -e .
 
 ENV AUDITSYS_ML_DIR=/opt/auditsys/ml
 COPY ml/golden_datasets/financial_qa_v1.json /opt/auditsys/ml/golden_datasets/
+COPY ml/golden_datasets/amber-finch-financial-qa-v1.pdf /opt/auditsys/ml/golden_datasets/
 COPY ml/evals/ragas_config.yaml /opt/auditsys/ml/evals/
 RUN useradd -m appuser && chown -R appuser:appuser /app \
     && install -d -o appuser -g appuser /opt/auditsys/ml/evals/results

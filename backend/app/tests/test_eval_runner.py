@@ -31,6 +31,96 @@ def suite(tmp_path):
     return {"dataset_path": dataset, "config_path": config}
 
 
+@pytest.fixture
+def calibrated(suite):
+    dataset = json.loads(suite["dataset_path"].read_text())
+    dataset["expected_document_sha256"] = "a" * 64
+    for item, page in zip(dataset["items"], [7, 3], strict=True):
+        item["expected_page"] = page
+    suite["dataset_path"].write_text(json.dumps(dataset))
+    suite["config_path"].write_text(
+        json.dumps({"live_baselines": {"faithfulness": 0.95, "expected_page_coverage": 1.0}})
+    )
+    return suite
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cited", "refused", "indexed", "faithfulness", "coverage", "passed"),
+    [
+        ([("gold", 3), ("gold", 3), ("other", 3)], False, True, 0.95, 1.0, True),
+        ([("other", 3), ("gold", 8)], False, True, 1.0, 0.5, False),
+        ([], False, True, 1.0, 0.5, False),
+        ([("gold", 3)], True, True, 1.0, 0.5, False),
+        ([("gold", 3)], False, False, 1.0, 0.0, False),
+        ([("gold", 3)], False, True, 0.94, 1.0, False),
+    ],
+    ids=["exact-floor", "wrong-doc-or-page", "uncited", "abstention", "missing-fixture", "low-rubric"],
+)
+async def test_expected_page_grade_is_deterministic_and_persisted(
+    calibrated, monkeypatch, cited, refused, indexed, faithfulness, coverage, passed
+):
+    # Both successes and misses retrieved evidence; only the final citations count.
+    monkeypatch.setattr(runner.settings, "audit_grade_pipeline", False)
+    states = [
+        {
+            "answer": "Generated answer",
+            "context": {"chunks": [{"content": "Retrieved evidence"}]},
+            "citations": [{"document_id": doc, "page_number": page} for doc, page in refs],
+        }
+        for refs in [[("gold", 7)], cited]
+    ]
+    if refused:
+        states[1]["status"] = "refused"
+    monkeypatch.setattr(runner, "run_rag_pipeline", AsyncMock(side_effect=states))
+    judge = AsyncMock(return_value=json.dumps(dict.fromkeys(azure_rubric.RUBRICS, faithfulness)))
+    monkeypatch.setattr(azure_rubric, "verifier_chat_fn", lambda **kwargs: judge)
+    db = Mock()
+    lookup = db.table.return_value.select.return_value
+    lookup.eq.return_value = lookup
+    lookup.limit.return_value.execute.return_value.data = [{"id": "gold"}] if indexed else []
+    monkeypatch.setattr(runner, "get_supabase", lambda: db)
+
+    result = await runner.run_eval_suite(**calibrated, use_live_agent=True, user_id="owner")
+
+    assert lookup.eq.call_args_list == [
+        call("uploaded_by", "owner"), call("content_hash", "a" * 64), call("status", "indexed")
+    ]
+    assert result.scores["expected_page_coverage"] == coverage
+    assert result.passed is passed
+    assert [q["expected_page"] for q in result.per_question] == [7, 3]
+    assert [q["expected_page_hit"] for q in result.per_question] == [indexed, coverage == 1.0]
+    assert all(q["expected_document_id"] == ("gold" if indexed else None) for q in result.per_question)
+    assert all("expected_page" not in arg.args[0][-1]["content"] for arg in judge.await_args_list)
+    record = db.table.return_value.upsert.call_args.args[0]
+    assert record["status"] == "completed" and record["passed"] is passed
+    assert record["scores"] == result.scores and record["baselines"] == result.baselines
+    assert record["per_question"] == result.per_question
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_field", ["missing-hash", "missing-page", "bool-page", "zero-page"])
+async def test_invalid_coverage_manifest_fails_before_model_or_db(calibrated, monkeypatch, bad_field):
+    path = calibrated["dataset_path"]
+    dataset = json.loads(path.read_text())
+    if bad_field == "missing-hash":
+        del dataset["expected_document_sha256"]
+    elif bad_field == "missing-page":
+        del dataset["items"][1]["expected_page"]
+    else:
+        dataset["items"][1]["expected_page"] = True if bad_field == "bool-page" else 0
+    path.write_text(json.dumps(dataset))
+    graph_call = AsyncMock()
+    db = Mock()
+    monkeypatch.setattr(runner, "run_rag_pipeline", graph_call)
+    monkeypatch.setattr(runner, "get_supabase", db)
+
+    with pytest.raises(ValueError, match="expected_document_sha256|expected_page"):
+        await runner.run_eval_suite(**calibrated, use_live_agent=True, user_id="owner")
+    graph_call.assert_not_awaited()
+    db.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audit_grade", [False, True], ids=["legacy-rag", "audit-grade"])
 async def test_live_eval_grades_current_user_graph_and_saves_only_scores(

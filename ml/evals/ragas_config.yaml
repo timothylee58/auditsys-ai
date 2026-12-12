@@ -6,8 +6,13 @@ baselines:
   answer_relevancy: 0.75    # Answer addresses the question asked
   context_recall: 0.70      # Ground truth covered by retrieved chunks
 
-# Azure rubric scores are reported independently. Set thresholds only after calibration.
-live_baselines: {}
+# Initial live floors from the two 20-question staging runs documented in README.md.
+# Citation coverage is deterministic: one missed expected page fails the run.
+live_baselines:
+  faithfulness: 0.95
+  answer_relevancy: 0.95
+  context_recall: 0.90
+  expected_page_coverage: 1.00
 
 # Dataset
 dataset:
