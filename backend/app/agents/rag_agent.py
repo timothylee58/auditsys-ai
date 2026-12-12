@@ -1,35 +1,24 @@
 """LangGraph RAG agent: retrieve -> synthesise -> validate."""
 from __future__ import annotations
 
-import re
 from typing import Any, TypedDict
 
 from loguru import logger
-from openai import AsyncAzureOpenAI
 
+from app.cite.claims import ClaimParseError, SpanIndex, generate_claims, render_answer
+from app.cite.spans import spans_from_rows
+from app.cite.verify import Verdict, precheck
 from app.core.database import get_supabase
+from app.core.llm import main_chat_fn
 from app.core.settings import settings
 from app.guardrails.confidence_gate import confidence_gate, score_confidence
+from app.guardrails.input import neutralize_retrieved_text
 from app.guardrails.output_validator import validate_output
 from app.guardrails.pii_detector import scan_pii
 from app.services.embedding_service import get_embedding
 
-# Matches the "[doc:1a2b3c4d p.3]" labels _build_context_block prepends to
-# each chunk and the system prompt asks the model to echo back inline —
-# i.e. what the model actually cited, not just what was retrieved.
-_CITATION_PATTERN = re.compile(r"\[doc:([0-9a-f]{1,8})\s+p\.(\S+?)\]")
-
 MATCH_COUNT = 6
-
-SYSTEM_PROMPT = (
-    "You are AuditSys AI, a governed financial and audit document assistant. "
-    "Answer strictly using the provided context excerpts. If the context does "
-    "not contain the answer, say you don't have enough grounded evidence — "
-    "never speculate or invent figures. Cite the source document/page for "
-    "every factual claim."
-)
-
-PROMPT_VERSION = "rag-agent-v1"
+PROMPT_VERSION = "rag-agent-v2"
 
 
 class AgentState(TypedDict, total=False):
@@ -76,97 +65,65 @@ async def retrieve_context(state: AgentState) -> AgentState:
     return {**state, "context": {"chunks": chunks}}
 
 
-def _build_context_block(chunks: list[dict]) -> str:
-    parts = []
-    for chunk in chunks:
-        label = f"[doc:{chunk.get('document_id', '?')[:8]} p.{chunk.get('page_number', '?')}]"
-        parts.append(f"{label} {chunk.get('content', '')}")
-    return "\n\n".join(parts)
-
-
-def _parse_cited_chunks(answer: str, chunks: list[dict]) -> list[dict]:
-    """
-    Find which of the retrieved chunks the model actually cited, by
-    matching the "[doc:xxx p.N]" markers it was asked to echo back
-    against the same document_id/page_number pairs handed to it in
-    _build_context_block. Chunks the model never referenced are excluded
-    — this is what makes citation coverage in score_confidence a real
-    signal instead of a tautology (citations == retrieved_chunks always
-    "matches").
-    """
-    matches = _CITATION_PATTERN.findall(answer)
-    if not matches:
-        return []
-
-    cited = []
-    seen = set()
-    for doc_prefix, page in matches:
-        for chunk in chunks:
-            document_id = str(chunk.get("document_id") or "")
-            page_number = chunk.get("page_number")
-            page_str = str(page_number) if page_number is not None else "?"
-            if document_id.startswith(doc_prefix) and page_str == page:
-                key = (document_id, page_str)
-                if key not in seen:
-                    seen.add(key)
-                    cited.append(chunk)
-                break
-    return cited
+def _uncited(state: AgentState, answer: str) -> AgentState:
+    return {**state, "answer": answer, "citations": [], "confidence_score": 0.0}
 
 
 async def synthesise_answer(state: AgentState) -> AgentState:
-    """Azure OpenAI answer synthesis node."""
+    """Generate structured claims and bind their source labels to this retrieval."""
     logger.info("node=synthesise_answer")
     chunks = state.get("context", {}).get("chunks", [])
+    index = SpanIndex.from_spans(spans_from_rows(chunks))
+    if not index.spans:
+        return _uncited(
+            state,
+            "No grounded evidence was found in the indexed documents for this "
+            "question. Upload relevant documents or rephrase the query.",
+        )
 
-    if not chunks:
-        return {
-            **state,
-            "answer": (
-                "No grounded evidence was found in the indexed documents for this "
-                "question. Upload relevant documents or rephrase the query."
-            ),
-            "citations": [],
-            "confidence_score": 0.0,
-        }
+    try:
+        parsed = await generate_claims(
+            state["question"],
+            index,
+            main_chat_fn(),
+            transform=lambda text: neutralize_retrieved_text(text)[0],
+            retries=0,
+            abstain_on_conflict=True,
+        )
+    except ClaimParseError:
+        logger.warning("rag_citations_unparseable")
+        return _uncited(state, "The answer could not be produced with verifiable citations.")
+    if parsed.insufficient_evidence:
+        return _uncited(state, "The retrieved passages do not contain enough evidence to answer.")
 
-    context_block = _build_context_block(chunks)
-    client = AsyncAzureOpenAI(
-        api_key=settings.azure_openai_api_key,
-        azure_endpoint=settings.azure_openai_endpoint or "",
-        api_version=settings.azure_openai_api_version,
-    )
-    response = await client.chat.completions.create(
-        model=settings.azure_openai_deployment,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Context:\n{context_block}\n\nQuestion: {state['question']}",
-            },
-        ],
-    )
-    answer = response.choices[0].message.content or ""
+    # The parser already discards claims with missing or unknown source labels.
+    # Check direct quotations in the selected passages without imposing a
+    # particular numeric format on paraphrases (e.g. $12.80m vs $12.8m).
+    text_by_id = {span.span_id: span.text for span in index.spans}
+    claims = []
+    for claim in parsed.claims:
+        cited_texts = [text_by_id[sid] for sid in claim.span_ids]
+        verdict = precheck(claim, cited_texts, strict_numbers=False)
+        if verdict is None or verdict.verdict != Verdict.UNSUPPORTED:
+            claims.append(claim)
+    if not claims:
+        return _uncited(state, "No statement in the answer could be attributed to the evidence.")
 
-    cited_chunks = _parse_cited_chunks(answer, chunks)
+    answer, references, _ = render_answer(claims, index, excerpt_chars=0)
+    rows = {row["span_id"]: row for row in chunks if row.get("span_id")}
+    cited_chunks = [rows[ref["span_id"]] for ref in references]
     confidence_score = await score_confidence(answer, chunks, cited_chunks)
-
     citations = [
         {
-            "document_id": c.get("document_id"),
-            "page_number": c.get("page_number"),
-            "similarity": c.get("similarity"),
+            "index": ref["index"],
+            "span_id": ref["span_id"],
+            "document_id": ref["document_id"],
+            "page_number": ref["page_number"],
+            "similarity": chunk.get("similarity"),
         }
-        for c in cited_chunks
+        for ref, chunk in zip(references, cited_chunks, strict=True)
     ]
-
-    return {
-        **state,
-        "answer": answer,
-        "citations": citations,
-        "confidence_score": confidence_score,
-    }
+    return {**state, "answer": answer, "citations": citations, "confidence_score": confidence_score}
 
 
 async def validate_output_node(state: AgentState) -> AgentState:

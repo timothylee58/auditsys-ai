@@ -53,3 +53,32 @@ async def test_query_release_checks_validation_and_confidence(
     else:
         assert review.await_args.kwargs["draft_answer"] == draft
         assert result.review_item_id == "review-1"
+
+
+@pytest.mark.asyncio
+async def test_old_cached_answer_is_regenerated_with_current_citations(monkeypatch):
+    cached = {"answer": "Old answer", "citations": [], "confidence": 0.99, "validation_passed": True}
+    read = AsyncMock(return_value=cached)
+    write = AsyncMock()
+    citation = {"index": 1, "document_id": "doc-1", "page_number": 3}
+    fresh = {
+        "answer": "Updated answer [1]",
+        "citations": [citation],
+        "confidence_score": 0.99,
+        "validation_passed": True,
+    }
+    agent = AsyncMock(return_value=fresh)
+    monkeypatch.setattr(query_service.settings, "audit_grade_pipeline", False)
+    monkeypatch.setattr(query_service, "get_cached_answer", read)
+    monkeypatch.setattr(query_service, "set_cached_answer", write)
+    monkeypatch.setattr(query_service, "run_agent", agent)
+    monkeypatch.setattr(query_service.audit_service, "record_query", AsyncMock())
+
+    result = await query_service.run_query("What changed?", user_id="requester")
+    assert result.sources == [citation]
+    record = write.await_args.args[2]
+    assert record["prompt_version"] == query_service.PROMPT_VERSION
+    read.return_value = record
+    repeated = await query_service.run_query("What changed?", user_id="requester")
+    assert repeated.answer == result.answer and repeated.sources == result.sources
+    agent.assert_awaited_once_with("What changed?", user_id="requester")

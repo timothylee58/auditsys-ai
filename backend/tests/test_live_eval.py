@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -74,25 +75,56 @@ def test_live_eval_scores_only_the_authenticated_owners_evidence(monkeypatch, tm
 
         owner_id, owner, document, evidence = account_with_document("owner")
         other_id, other, _, other_evidence = account_with_document("other")
+        # Retrieval returns both owner pages. Only page 1 supports the model's
+        # answer, so returning every retrieved passage as a citation must fail.
+        unrelated = "Page two lists the office opening hours."
+        db.table("document_chunks").insert(
+            {
+                "document_id": document,
+                "page_number": 2,
+                "chunk_index": 1,
+                "content": unrelated,
+                "embedding": vector,
+            }
+        ).execute()
         monkeypatch.setattr(settings, "admin_user_ids_raw", owner_id)
         cleanup.callback(
             lambda: db.table("eval_results").delete().eq("user_id", owner_id).execute()
         )
-        answer = f"The ledger confirms the adjustment. [doc:{document[:8]} p.1]"
+        answer = f"{evidence} [1]"
         expected_scores = {"faithfulness": 1.0, "answer_relevancy": 0.5, "context_recall": 0.25}
+        dataset = json.loads(ragas_runner.DEFAULT_DATASET_PATH.read_text())["items"]
+        unknown_source, unsupported, abstain = (item["question"] for item in dataset[-3:])
+        negative_cases = {unknown_source, unsupported, abstain}
+        invented = 'The ledger states "a transfer of 98765 dollars".'
         judged_questions = []
 
         async def completion(*, messages, **kwargs):
             prompt = messages[-1]["content"]
             assert other_evidence not in prompt
-            if "response_format" in kwargs:
+            assert kwargs["response_format"] == {"type": "json_object"}
+            if prompt.startswith("SOURCES:"):
+                # The model supplies source handles, without inline citation prose.
+                source = re.search(r"\[(S\d+)\] \(page 1\)\n" + re.escape(evidence), prompt)
+                assert source and unrelated in prompt
+                question = prompt.split("QUESTION: ")[-1]
+                claims = [{"text": evidence, "sources": [source[1]]}]
+                if question == unknown_source:
+                    claims = [{"text": evidence, "sources": ["S999"]}]
+                elif question == unsupported:
+                    claims = [{"text": invented, "sources": [source[1]]}]
+                elif question == abstain:
+                    claims = []
+                content = json.dumps({"claims": claims, "insufficient_evidence": not claims})
+            else:
                 sample = json.loads(prompt)
-                assert sample["contexts"] == [evidence] and sample["answer"] == answer
+                assert set(sample["contexts"]) == {evidence, unrelated}
+                if sample["question"] in negative_cases:
+                    assert all(text not in sample["answer"] for text in ("[1]", invented, evidence))
+                else:
+                    assert sample["answer"] == answer
                 judged_questions.append(sample["question"])
                 content = json.dumps(expected_scores)
-            else:
-                assert evidence in prompt
-                content = answer
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
             )
@@ -102,7 +134,7 @@ def test_live_eval_scores_only_the_authenticated_owners_evidence(monkeypatch, tm
             return_value=SimpleNamespace(data=[SimpleNamespace(embedding=vector)])
         )
         azure.chat.completions.create = completion
-        for module in (embedding_service, rag_agent, llm):
+        for module in (embedding_service, llm):
             monkeypatch.setattr(module, "AsyncAzureOpenAI", lambda **kwargs: azure)
 
         assert api.post("/evals/run", headers=other).status_code == 403
@@ -116,12 +148,17 @@ def test_live_eval_scores_only_the_authenticated_owners_evidence(monkeypatch, tm
         result = poll.json()["result"]
         assert result["mode"] == "live" and result["pipeline"] == "legacy-rag"
         assert result["scoring_method"] == "azure-rubric-v1" and result["scores"] == expected_scores
-        dataset = json.loads(ragas_runner.DEFAULT_DATASET_PATH.read_text())["items"]
         assert judged_questions == [item["question"] for item in dataset]
         assert [row["id"] for row in result["per_question"]] == [item["id"] for item in dataset]
-        assert all(
-            row["citation_count"] == row["context_count"] == 1 for row in result["per_question"]
-        )
+        for row in result["per_question"]:
+            assert row["context_count"] == 2
+            expected = (
+                []
+                if row["question"] in negative_cases
+                else [{"document_id": document, "page_number": 1}]
+            )
+            assert row["cited_sources"] == expected
+            assert row["citation_count"] == len(expected)
 
         (saved,) = db.table("eval_results").select("*").eq("run_id", job_id).execute().data
         assert (
@@ -132,7 +169,7 @@ def test_live_eval_scores_only_the_authenticated_owners_evidence(monkeypatch, tm
         assert (
             saved["scores"] == expected_scores and saved["per_question"] == result["per_question"]
         )
-        for private_text in (answer, evidence, other_evidence):
+        for private_text in (answer, evidence, unrelated, other_evidence):
             assert private_text not in json.dumps(saved)
         assert api.get(f"/evals/results/{job_id}", headers=owner).json() == saved
         assert api.get(f"/evals/results/{job_id}", headers=other).status_code == 404

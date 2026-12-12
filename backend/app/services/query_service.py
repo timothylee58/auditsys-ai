@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from app.agent.state import GENERATION_PROMPT_VERSION
 from app.agents.rag_agent import PROMPT_VERSION, run_agent
 from app.core.redis_client import get_cached_answer, set_cached_answer
 from app.core.settings import settings
@@ -114,7 +115,7 @@ async def run_query(
         answer=answer if status == "answered" else None,
         citations=citations,
         confidence_score=confidence,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=GENERATION_PROMPT_VERSION if audit_grade else PROMPT_VERSION,
         model_name=settings.azure_openai_deployment or "unknown",
         trace_id=trace_id,
         status=status,
@@ -149,7 +150,10 @@ async def run_query(
 
 async def _get_cached(question: str, user_id: str) -> dict | None:
     try:
-        return await get_cached_answer(question, user_id)
+        entry = await get_cached_answer(question, user_id)
+        if entry and entry.get("prompt_version") == PROMPT_VERSION:
+            return entry
+        return None
     except Exception as exc:  # noqa: BLE001 - cache is best-effort, never blocks a query
         logger.debug("query_cache_read_failed error={}", exc)
         return None
@@ -171,6 +175,7 @@ async def _set_cached(
             question,
             user_id,
             {
+                "prompt_version": PROMPT_VERSION,
                 "answer": answer,
                 "citations": citations,
                 "confidence": confidence,

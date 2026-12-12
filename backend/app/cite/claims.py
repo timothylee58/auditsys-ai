@@ -146,7 +146,7 @@ def _load_json(raw: str) -> dict[str, Any]:
     return data
 
 
-def parse_claims(raw: str, index: SpanIndex) -> ParsedClaims:
+def parse_claims(raw: str, index: SpanIndex, *, abstain_on_conflict: bool = False) -> ParsedClaims:
     """Turn model output into validated claims bound to real span ids."""
     data = _load_json(raw)
     items = data.get("claims")
@@ -154,6 +154,8 @@ def parse_claims(raw: str, index: SpanIndex) -> ParsedClaims:
         raise ClaimParseError("'claims' must be a list")
 
     insufficient = bool(data.get("insufficient_evidence", False))
+    if insufficient and abstain_on_conflict:
+        return ParsedClaims(insufficient_evidence=True)
     claims: list[Claim] = []
     rejected: list[RejectedClaim] = []
 
@@ -203,6 +205,7 @@ async def generate_claims(
     *,
     transform: Callable[[str], str] | None = None,
     retries: int = 1,
+    abstain_on_conflict: bool = False,
 ) -> ParsedClaims:
     """Ask the model for cited claims. Retries once on unparseable output;
     raises ``ClaimParseError`` if it still fails (callers must refuse)."""
@@ -220,7 +223,7 @@ async def generate_claims(
     for _ in range(retries + 1):
         raw = await chat(messages)
         try:
-            return parse_claims(raw, index)
+            return parse_claims(raw, index, abstain_on_conflict=abstain_on_conflict)
         except ClaimParseError as exc:
             last_error = exc
     assert last_error is not None

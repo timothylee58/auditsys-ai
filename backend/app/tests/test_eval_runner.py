@@ -45,7 +45,13 @@ async def test_live_eval_grades_current_user_graph_and_saves_only_scores(
                 SimpleNamespace(text="Uncited span"),
             ],
             "context": {"chunks": [{"content": "Authorized chunk"}]},
-            "citations": [{"id": "1"}],
+            "citations": [
+                {
+                    "document_id": "a36c92e7-b42f-426c-b240-f965cfd4a59f",
+                    "page_number": 3,
+                    "excerpt": "Private source excerpt",
+                }
+            ],
         },
         {"answer": "No evidence", "spans": [], "context": {"chunks": []}, "citations": []},
     ]
@@ -93,6 +99,10 @@ async def test_live_eval_grades_current_user_graph_and_saves_only_scores(
     assert result.passed is None and result.baselines == {}
     assert [q["context_count"] for q in result.per_question] == [len(contexts), 0]
     assert [q["citation_count"] for q in result.per_question] == [1, 0]
+    assert [q["cited_sources"] for q in result.per_question] == [
+        [{"document_id": "a36c92e7-b42f-426c-b240-f965cfd4a59f", "page_number": 3}],
+        [],
+    ]
     db.table.assert_called_once_with("eval_results")
     upsert = db.table.return_value.upsert
     record = upsert.call_args.args[0]
@@ -102,7 +112,10 @@ async def test_live_eval_grades_current_user_graph_and_saves_only_scores(
     assert record["user_id"] == "owner" and record["status"] == "completed"
     assert record["per_question"] == result.per_question and record["scores"] == result.scores
     assert record["scoring_method"] == result.scoring_method and "faithfulness" not in record
-    assert all(value not in json.dumps(record) for value in ["Fresh private draft", *contexts])
+    assert all(
+        value not in json.dumps(record)
+        for value in ["Fresh private draft", "Private source excerpt", *contexts]
+    )
 
 
 @pytest.mark.asyncio
@@ -153,24 +166,34 @@ async def test_live_eval_surfaces_persistence_failure(suite, monkeypatch):
 @pytest.mark.asyncio
 async def test_live_eval_passes_owner_to_retrieval_inside_compiled_graph(suite, monkeypatch):
     from app.agents import rag_agent
+    from app.cite.spans import content_hash, span_id_for
+    from app.core import llm
 
     monkeypatch.setattr(runner.settings, "audit_grade_pipeline", False)
     monkeypatch.setattr(runner.settings, "presidio_enabled", False)
     embed = AsyncMock(side_effect=[[0.1], [0.2]])
     monkeypatch.setattr(rag_agent, "get_embedding", embed)
     retrieval = Mock()
+    passage = "The ledger records the inventory adjustment."
+    text_hash = content_hash(passage)
     retrieval.rpc.return_value.execute.return_value.data = [
-        {"content": "On the ledger", "document_id": "deadbeef", "page_number": 1}
+        {
+            "content": passage,
+            "document_id": "deadbeef",
+            "page_number": 1,
+            "span_id": span_id_for("deadbeef", 1, 0, text_hash),
+            "content_hash": text_hash,
+        }
     ]
     monkeypatch.setattr(rag_agent, "get_supabase", lambda: retrieval)
-    answer = "The ledger records it [doc:deadbeef p.1]."
+    generated = json.dumps({"claims": [{"text": passage, "sources": ["S1"]}]})
     client = Mock()
     client.chat.completions.create = AsyncMock(
         return_value=SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=answer))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=generated))]
         )
     )
-    monkeypatch.setattr(rag_agent, "AsyncAzureOpenAI", lambda **kwargs: client)
+    monkeypatch.setattr(llm, "AsyncAzureOpenAI", lambda **kwargs: client)
     judge = AsyncMock(return_value=json.dumps({name: 1 for name in azure_rubric.RUBRICS}))
     monkeypatch.setattr(azure_rubric, "verifier_chat_fn", lambda **kwargs: judge)
     monkeypatch.setattr(runner, "_persist_to_supabase", Mock())
@@ -187,6 +210,6 @@ async def test_live_eval_passes_owner_to_retrieval_inside_compiled_graph(suite, 
     assert client.chat.completions.create.await_count == 2
     for invocation in judge.await_args_list:
         sample = json.loads(invocation.args[0][1]["content"])
-        assert sample["answer"] == answer
-        assert sample["contexts"] == ["On the ledger"]
+        assert sample["answer"] == f"{passage} [1]"
+        assert sample["contexts"] == [passage]
     assert [row["citation_count"] for row in result.per_question] == [1, 1]

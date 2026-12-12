@@ -1,5 +1,6 @@
 """Run against a disposable local Supabase project with both migrations applied."""
 
+import json
 import os
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -12,7 +13,8 @@ from fastapi.testclient import TestClient
 from supabase import create_client
 
 from app.agents import rag_agent
-from app.core import database
+from app.cite.spans import content_hash, span_id_for
+from app.core import database, llm
 from app.core.settings import settings
 from app.main import app
 
@@ -44,15 +46,19 @@ def test_two_user_review_boundary(monkeypatch, similarity, finding, valid):
     monkeypatch.setattr(settings, "confidence_threshold", 0.75)
     monkeypatch.setattr(settings, "presidio_enabled", False)
     document_id = str(uuid4())
-    draft = f"{finding} [doc:{document_id[:8]} p.1]"
+    draft = f"{finding} [1]"
 
     # Supply deterministic evidence and a model completion. The graph still
     # computes confidence, parses citations and validates the actual draft.
     async def retrieve(state):
+        text_hash = content_hash(finding)
         chunk = {
             "document_id": document_id,
+            "span_id": span_id_for(document_id, 1, 0, text_hash),
+            "content_hash": text_hash,
             "source": "policy.pdf",
             "page_number": 1,
+            "chunk_index": 0,
             "content": finding,
             "score": similarity,
             "similarity": similarity,
@@ -60,13 +66,14 @@ def test_two_user_review_boundary(monkeypatch, similarity, finding, valid):
         return {**state, "context": {"chunks": [chunk]}}
 
     model = MagicMock()
+    generated = json.dumps({"claims": [{"text": finding, "sources": ["S1"]}]})
     model.chat.completions.create = AsyncMock(
         return_value=SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=draft))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=generated))]
         )
     )
     monkeypatch.setattr(rag_agent, "retrieve_context", retrieve)
-    monkeypatch.setattr(rag_agent, "AsyncAzureOpenAI", lambda **kwargs: model)
+    monkeypatch.setattr(llm, "AsyncAzureOpenAI", lambda **kwargs: model)
     monkeypatch.setattr(rag_agent, "_agent_graph", None)
     monkeypatch.setattr("app.services.query_service._get_cached", AsyncMock(return_value=None))
     monkeypatch.setattr("app.core.rate_limit.enforce_rate_limit", AsyncMock())

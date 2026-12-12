@@ -77,7 +77,7 @@ export default function QueryPage() {
               <ul className="space-y-2">
                 {result.citations.map((src, i) => (
                   <li key={`${src.document_id}-${i}`} className="rounded-md border border-line bg-panel/60 p-3 text-sm text-zinc-300">
-                    Document {src.document_id?.slice(0, 8)} · page {src.page_number ?? "—"}
+                    {src.index != null && `[${src.index}] `}Document {src.document_id?.slice(0, 8)} · page {src.page_number ?? "—"}
                     {typeof src.similarity === "number" && (
                       <span className="ml-2 text-xs text-zinc-500">{Math.round(src.similarity * 100)}% match</span>
                     )}

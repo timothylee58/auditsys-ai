@@ -84,10 +84,15 @@ async def _collect_rows(
             else:
                 chunks = result.get("context", {}).get("chunks", [])
                 contexts = [chunk["content"] for chunk in chunks if chunk.get("content")]
+            # Save only the source coordinates needed to check attribution.
+            # Citation objects from the audit graph also contain private excerpts.
             row.update(
                 answer=result["answer"],
                 contexts=contexts,
-                citation_count=len(result.get("citations", [])),
+                cited_sources=[
+                    {"document_id": citation["document_id"], "page_number": citation.get("page_number")}
+                    for citation in result.get("citations", [])
+                ],
                 context_count=len(contexts),
             )
         rows.append(row)
@@ -225,7 +230,11 @@ async def run_eval_suite(
     if use_live_agent:
         scored = await azure_rubric.score_rows(rows)
         for scores, row in zip(scored["per_question"], rows, strict=True):
-            scores.update(context_count=row["context_count"], citation_count=row["citation_count"])
+            scores.update(
+                context_count=row["context_count"],
+                citation_count=len(row["cited_sources"]),
+                cited_sources=row["cited_sources"],
+            )
     else:
         scored = await asyncio.to_thread(_score_with_ragas, rows, list(baselines))
     summary = scored["summary"]
