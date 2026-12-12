@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y \
     libpoppler-cpp-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Install the configured Presidio model so the API can validate its first request offline.
@@ -17,11 +17,16 @@ ARG PRESIDIO_SPACY_MODEL=en_core_web_lg
 ENV PRESIDIO_SPACY_MODEL=${PRESIDIO_SPACY_MODEL}
 RUN PIP_NO_CACHE_DIR=1 python -m spacy download "${PRESIDIO_SPACY_MODEL}"
 
-COPY . .
+COPY backend/app ./app
+COPY backend/scripts ./scripts
+COPY backend/pyproject.toml .
+ENV AUDITSYS_ML_DIR=/opt/auditsys/ml
+COPY ml/golden_datasets/financial_qa_v1.json /opt/auditsys/ml/golden_datasets/
+COPY ml/evals/ragas_config.yaml /opt/auditsys/ml/evals/
 
 # Run as an unprivileged user — the app only needs to bind 8000.
 RUN useradd --create-home --uid 1000 appuser \
-    && chown -R appuser:appuser /app
+    && install -d -o appuser -g appuser /opt/auditsys/ml/evals/results
 USER appuser
 
 EXPOSE 8000

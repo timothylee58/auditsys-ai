@@ -1,0 +1,14 @@
+**
+!backend/
+!backend/requirements.txt
+!backend/pyproject.toml
+!backend/app/
+!backend/app/**
+!backend/scripts/
+!backend/scripts/**
+!ml/
+!ml/evals/
+!ml/evals/ragas_config.yaml
+!ml/golden_datasets/
+!ml/golden_datasets/financial_qa_v1.json
+**/__pycache__/

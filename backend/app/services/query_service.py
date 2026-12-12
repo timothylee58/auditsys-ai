@@ -22,6 +22,15 @@ class QueryResult:
     review_item_id: str | None = None
 
 
+async def run_rag_pipeline(question: str, *, user_id: str, audit_grade: bool) -> dict:
+    """Generate an answer with the selected graph, before cache, review and audit writes."""
+    if audit_grade:
+        from app.agent.graph import run_audit_agent
+
+        return await run_audit_agent(question, user_id=user_id)
+    return await run_agent(question, user_id=user_id)
+
+
 async def run_query(
     question: str,
     *,
@@ -50,13 +59,9 @@ async def run_query(
         validation_errors = cached.get("validation_errors", [])
         pii_detected = cached.get("pii_detected", False)
     else:
+        result = await run_rag_pipeline(question, user_id=user_id, audit_grade=audit_grade)
         if audit_grade:
-            from app.agent.graph import run_audit_agent
-
-            result = await run_audit_agent(question, user_id=user_id)
             audit_state = result
-        else:
-            result = await run_agent(question, user_id=user_id)
         answer = result.get("answer", "")
         citations = result.get("citations", [])
         confidence = float(result.get("confidence_score", 0.0))

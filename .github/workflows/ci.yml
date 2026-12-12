@@ -40,6 +40,11 @@ jobs:
           set -a
           eval "$(supabase status -o env)"
           AUDITSYS_REVIEW_INTEGRATION=1 PYTHONPATH=backend pytest backend/tests/test_review_boundary.py
+      - name: Run a signed-in live evaluation against private evidence
+        run: |
+          set -a
+          eval "$(supabase status -o env)"
+          AUDITSYS_EVAL_INTEGRATION=1 PYTHONPATH=backend pytest backend/tests/test_live_eval.py
       - uses: actions/setup-node@v4
         with:
           node-version: 22

@@ -10,7 +10,11 @@ COPY backend/pyproject.toml ./pyproject.toml
 COPY backend/app ./app
 RUN pip install --no-cache-dir -e .
 
-RUN useradd -m appuser && chown -R appuser:appuser /app
+ENV AUDITSYS_ML_DIR=/opt/auditsys/ml
+COPY ml/golden_datasets/financial_qa_v1.json /opt/auditsys/ml/golden_datasets/
+COPY ml/evals/ragas_config.yaml /opt/auditsys/ml/evals/
+RUN useradd -m appuser && chown -R appuser:appuser /app \
+    && install -d -o appuser -g appuser /opt/auditsys/ml/evals/results
 USER appuser
 
 EXPOSE 8000

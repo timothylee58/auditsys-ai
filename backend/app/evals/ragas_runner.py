@@ -1,21 +1,8 @@
-"""RAGAS evaluation runner.
+"""Evaluate a caller-scoped graph run, or score stored dataset fixtures with RAGAS."""
 
-Scores the golden Q&A dataset with RAGAS and persists a summary (plus
-per-question detail) to Supabase `eval_results` and, when configured, to
-`ml/evals/results/`. Used by both the `/evals/run` API route and
-`backend/scripts/run_evals.py` (CI gate).
-
-Two modes:
-  - use_live_agent=False (default): scores the dataset's own precomputed
-    `answer`/`contexts` fields. Fast, no agent/DB calls — good for a CI
-    smoke test of the eval pipeline, but only as good as the precomputed
-    answers checked into the dataset (see the dataset file's own
-    `description` for how trustworthy those currently are).
-  - use_live_agent=True (--live): runs each question through the live
-    `run_agent()` RAG pipeline and scores what it actually returns today.
-"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -27,12 +14,15 @@ from typing import Any
 import yaml
 from loguru import logger
 
-from app.agents.rag_agent import run_agent
 from app.core.database import get_supabase
+from app.core.settings import settings
+from app.evals import azure_rubric
+from app.services.query_service import run_rag_pipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_CONFIG_PATH = REPO_ROOT / "ml" / "evals" / "ragas_config.yaml"
-DEFAULT_DATASET_PATH = REPO_ROOT / "ml" / "golden_datasets" / "financial_qa_v1.json"
+ML_DIR = Path(os.environ.get("AUDITSYS_ML_DIR", REPO_ROOT / "ml"))
+DEFAULT_CONFIG_PATH = ML_DIR / "evals" / "ragas_config.yaml"
+DEFAULT_DATASET_PATH = ML_DIR / "golden_datasets" / "financial_qa_v1.json"
 TABLE = "eval_results"
 
 
@@ -43,7 +33,10 @@ class EvalResult:
     scores: dict[str, float]
     baselines: dict[str, float]
     per_question: list[dict[str, Any]] = field(default_factory=list)
-    passed: bool = False
+    passed: bool | None = None
+    mode: str = "precomputed"
+    scoring_method: str = "ragas"
+    pipeline: str | None = None
 
     def summary(self) -> str:
         lines = [f"Run ID: {self.run_id}", f"Dataset: {self.dataset_path}", ""]
@@ -51,11 +44,14 @@ class EvalResult:
         for name, score in self.scores.items():
             threshold = self.baselines.get(name)
             ok = threshold is None or score >= threshold
-            status = "PASS" if ok else "FAIL"
+            status = "—" if threshold is None else ("PASS" if ok else "FAIL")
             baseline_str = f"{threshold:.2f}" if threshold is not None else "-"
             lines.append(f"{name:<20}{score:<10.3f}{baseline_str:<10}{status}")
         lines.append("")
-        lines.append("All metrics above baseline" if self.passed else "Eval regression detected")
+        if self.passed is None:
+            lines.append("No baselines configured for this scoring method.")
+        else:
+            lines.append("All baselines met" if self.passed else "Eval regression detected")
         return "\n".join(lines)
 
 
@@ -70,33 +66,31 @@ def _load_dataset(dataset_path: Path) -> list[dict[str, Any]]:
 
 
 async def _collect_rows(
-    items: list[dict[str, Any]], *, use_live_agent: bool
+    items: list[dict[str, Any]], *, user_id: str | None, audit_grade: bool
 ) -> list[dict[str, Any]]:
-    if not use_live_agent:
-        return [
-            {
-                "id": item["id"],
-                "question": item["question"],
-                "answer": item.get("answer", ""),
-                "contexts": item.get("contexts") or [""],
-                "ground_truth": item["ground_truth"],
-            }
-            for item in items
-        ]
-
     rows = []
     for item in items:
-        result = await run_agent(item["question"])
-        contexts = [c.get("content", "") for c in result.get("context", {}).get("chunks", [])]
-        rows.append(
-            {
-                "id": item["id"],
-                "question": item["question"],
-                "answer": result.get("answer", ""),
-                "contexts": contexts or [""],
-                "ground_truth": item["ground_truth"],
-            }
-        )
+        row = {key: item[key] for key in ("id", "question", "ground_truth")}
+        if user_id is None:
+            row.update(answer=item.get("answer", ""), contexts=item.get("contexts") or [""])
+        else:
+            result = await run_rag_pipeline(
+                item["question"], user_id=user_id, audit_grade=audit_grade
+            )
+            if audit_grade:
+                # The audit graph's context.chunks contains only the final citations;
+                # its spans contain the authorized retrievals, including on refusal.
+                contexts = [span.text for span in result.get("spans", [])]
+            else:
+                chunks = result.get("context", {}).get("chunks", [])
+                contexts = [chunk["content"] for chunk in chunks if chunk.get("content")]
+            row.update(
+                answer=result["answer"],
+                contexts=contexts,
+                citation_count=len(result.get("citations", [])),
+                context_count=len(contexts),
+            )
+        rows.append(row)
     return rows
 
 
@@ -151,10 +145,7 @@ def _score_with_ragas(rows: list[dict[str, Any]], metric_names: list[str]) -> di
 
 
 def _persist_to_supabase(record: dict[str, Any]) -> None:
-    try:
-        get_supabase().table(TABLE).insert(record).execute()
-    except Exception as exc:  # noqa: BLE001 - eval results are best-effort to persist
-        logger.error("eval_result_persist_failed run_id={} error={}", record["run_id"], exc)
+    get_supabase().table(TABLE).upsert(record, on_conflict="id").execute()
 
 
 def _save_results_file(result: EvalResult, results_dir: Path) -> None:
@@ -163,6 +154,9 @@ def _save_results_file(result: EvalResult, results_dir: Path) -> None:
     payload = {
         "run_id": result.run_id,
         "dataset_path": str(result.dataset_path),
+        "mode": result.mode,
+        "pipeline": result.pipeline,
+        "scoring_method": result.scoring_method,
         "scores": result.scores,
         "baselines": result.baselines,
         "passed": result.passed,
@@ -177,7 +171,7 @@ def _write_github_step_summary(result: EvalResult) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
-    lines = ["## ❌ RAGAS eval regression", "", f"Run `{result.run_id}` fell below baseline.", ""]
+    lines = ["## Evaluation below baseline", "", f"Run `{result.run_id}` fell below baseline.", ""]
     lines.append("| metric | score | baseline | status |")
     lines.append("|---|---|---|---|")
     for name, score in result.scores.items():
@@ -195,32 +189,51 @@ async def run_eval_suite(
     dataset_path: Path = DEFAULT_DATASET_PATH,
     config_path: Path = DEFAULT_CONFIG_PATH,
     use_live_agent: bool = False,
+    user_id: str | None = None,
+    run_id: str | None = None,
 ) -> EvalResult:
-    """Run the golden-dataset eval suite and persist results."""
+    """Evaluate all rows. Live evaluations require an explicit evidence owner."""
+    if use_live_agent and (not user_id or not user_id.strip()):
+        raise ValueError("A user ID is required for live evaluation")
+    if user_id is not None and not use_live_agent:
+        raise ValueError("A user ID can only be used for live evaluation")
+    scoring_method = azure_rubric.METHOD if use_live_agent else "ragas"
+
     config = _load_config(config_path)
-    baselines: dict[str, float] = config.get("baselines", {})
-    metric_names = list(baselines.keys())
-
-    dataset_cfg = config.get("dataset", {})
-    min_samples = dataset_cfg.get("min_samples")
-
+    baseline_key = "baselines" if scoring_method == "ragas" else "live_baselines"
+    baselines: dict[str, float] = config.get(baseline_key, {})
     items = _load_dataset(dataset_path)
-    if min_samples and len(items) < min_samples:
+    min_samples = config.get("dataset", {}).get("min_samples") or 1
+    if not items or len(items) < min_samples:
         raise ValueError(
-            f"Dataset {dataset_path} has {len(items)} samples, below the configured "
-            f"min_samples={min_samples}"
+            f"Dataset {dataset_path} has {len(items)} samples, below min_samples={min_samples}"
         )
 
-    run_id = str(uuid.uuid4())
+    run_id = run_id or str(uuid.uuid4())
+    mode = "live" if use_live_agent else "precomputed"
+    audit_grade = settings.audit_grade_pipeline
+    pipeline = ("audit-grade" if audit_grade else "legacy-rag") if use_live_agent else None
     logger.info(
-        "eval_run_start run_id={} items={} live_agent={}", run_id, len(items), use_live_agent
+        "eval_run_start run_id={} items={} mode={} scorer={}",
+        run_id,
+        len(items),
+        mode,
+        scoring_method,
     )
 
-    rows = await _collect_rows(items, use_live_agent=use_live_agent)
-    scored = _score_with_ragas(rows, metric_names)
+    rows = await _collect_rows(items, user_id=user_id, audit_grade=audit_grade)
+    if use_live_agent:
+        scored = await azure_rubric.score_rows(rows)
+        for scores, row in zip(scored["per_question"], rows, strict=True):
+            scores.update(context_count=row["context_count"], citation_count=row["citation_count"])
+    else:
+        scored = await asyncio.to_thread(_score_with_ragas, rows, list(baselines))
     summary = scored["summary"]
-    passed = all(summary.get(name, 0.0) >= threshold for name, threshold in baselines.items())
-
+    passed = (
+        all(summary[name] >= threshold for name, threshold in baselines.items())
+        if baselines
+        else None
+    )
     result = EvalResult(
         run_id=run_id,
         dataset_path=dataset_path,
@@ -228,27 +241,47 @@ async def run_eval_suite(
         baselines=baselines,
         per_question=scored["per_question"],
         passed=passed,
+        mode=mode,
+        scoring_method=scoring_method,
+        pipeline=pipeline,
     )
 
-    _persist_to_supabase(
-        {
-            "run_id": run_id,
-            "dataset_name": dataset_path.stem,
-            "faithfulness": summary.get("faithfulness"),
-            "answer_relevancy": summary.get("answer_relevancy"),
-            "context_recall": summary.get("context_recall"),
-            "context_precision": summary.get("context_precision"),
-            "per_question": result.per_question,
-            "status": "completed",
-        }
-    )
+    record = {
+        "id": run_id,
+        "run_id": run_id,
+        "dataset_name": dataset_path.stem,
+        "mode": mode,
+        "pipeline": pipeline,
+        "user_id": user_id,
+        "scoring_method": scoring_method,
+        "scores": summary,
+        "baselines": baselines,
+        "passed": passed,
+        "per_question": result.per_question,
+        "status": "completed",
+    }
+    # The historic numeric columns are RAGAS measurements. Rubric scores live
+    # only in the versioned run's scores field so old charts cannot mix them.
+    if scoring_method == "ragas":
+        for name in ("faithfulness", "answer_relevancy", "context_recall", "context_precision"):
+            record[name] = summary.get(name)
 
     reporting = config.get("reporting", {})
     if reporting.get("save_results"):
-        results_path = reporting.get("results_path", "ml/evals/results/")
-        _save_results_file(result, REPO_ROOT / results_path)
-    if reporting.get("notify_on_failure") and not passed:
+        path = Path(reporting.get("results_path", "ml/evals/results/"))
+        results_dir = (
+            ML_DIR.joinpath(*path.parts[1:]) if path.parts[:1] == ("ml",) else REPO_ROOT / path
+        )
+        _save_results_file(result, results_dir)
+    if reporting.get("notify_on_failure") and passed is False:
         _write_github_step_summary(result)
+
+    try:
+        await asyncio.to_thread(_persist_to_supabase, record)
+    except Exception:
+        if use_live_agent:
+            raise
+        logger.warning("Offline run {} could not be saved to Supabase", run_id)
 
     logger.info("eval_run_complete run_id={} passed={} summary={}", run_id, passed, summary)
     return result

@@ -14,6 +14,11 @@ interface EvalRun {
   context_precision: number | null;
   status: string;
   created_at: string;
+  mode: "live" | "precomputed" | null;
+  pipeline: string | null;
+  scoring_method: string | null;
+  scores: Record<string, number> | null;
+  passed: boolean | null;
 }
 
 const METRIC_LABELS: Record<string, string> = {
@@ -62,24 +67,29 @@ export default function EvalsPage() {
     try {
       const { job_id } = await apiPost<{ job_id: string }>("/evals/run");
       await pollJob(job_id);
-      await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Eval run failed");
     } finally {
+      await refresh();
       setIsRunning(false);
     }
   }
 
   async function pollJob(jobId: string, attempt = 0): Promise<void> {
-    if (attempt > 120) return; // ~10 minutes at 5s intervals
-    const job = await apiGet<{ status: string }>(`/evals/run/${jobId}`);
-    if (job.status === "completed" || job.status === "failed") return;
+    if (attempt > 120) throw new Error("The evaluation is still running. Check its status in the run history.");
+    const job = await apiGet<{ status: string; error?: string }>(`/evals/run/${jobId}`);
+    if (job.status === "failed") throw new Error(job.error || "The evaluation failed.");
+    if (job.status === "completed") return;
     await new Promise((resolve) => setTimeout(resolve, 5000));
     return pollJob(jobId, attempt + 1);
   }
 
-  const latest = runs[0];
-  const previous = runs[1];
+  const completed = runs.filter((run) => run.status === "completed");
+  const latest = completed[0];
+  const previous = completed.slice(1).find((run) =>
+    run.scoring_method === latest.scoring_method && run.mode === latest.mode &&
+    run.pipeline === latest.pipeline && run.dataset_name === latest.dataset_name
+  );
 
   return (
     <section>
@@ -97,9 +107,10 @@ export default function EvalsPage() {
 
       {latest ? (
         <div className="mt-8 grid gap-4 md:grid-cols-4">
-          {Object.entries(METRIC_LABELS).map(([key, label]) => {
-            const score = latest[key as keyof EvalRun] as number | null;
-            const prevScore = previous?.[key as keyof EvalRun] as number | null | undefined;
+          {Object.keys(latest.scores ?? METRIC_LABELS).map((key) => {
+            const label = METRIC_LABELS[key] ?? key.replaceAll("_", " ");
+            const score = latest.scores?.[key] ?? latest[key as keyof EvalRun] as number | null;
+            const prevScore = previous?.scores?.[key] ?? previous?.[key as keyof EvalRun] as number | null | undefined;
             const trend = score != null && prevScore != null ? score - prevScore : null;
             return (
               <article key={key} className="rounded-md border border-line bg-panel p-6">
@@ -118,7 +129,7 @@ export default function EvalsPage() {
         </div>
       ) : (
         <p className="mt-8 rounded-md border border-line bg-panel/50 p-6 text-sm text-zinc-400">
-          No eval runs yet. Click &ldquo;Run Evals&rdquo; to score the agent against the golden dataset.
+          No completed evaluations yet.
         </p>
       )}
 
@@ -129,6 +140,9 @@ export default function EvalsPage() {
             {runs.map((run) => (
               <li key={run.id} className="rounded-md border border-line bg-panel/60 p-3 text-sm text-zinc-300">
                 {new Date(run.created_at).toLocaleString()} · {run.dataset_name} · {run.status}
+                {run.pipeline && ` · ${run.pipeline}`}
+                {run.scoring_method && ` · ${run.scoring_method}`}
+                {run.passed != null && (run.passed ? " · Passed baseline" : " · Below baseline")}
               </li>
             ))}
           </ul>
