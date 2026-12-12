@@ -39,6 +39,22 @@ user and resolve their organization membership before accessing data.
 
 - A user can only access records for organizations they belong to.
 - Every displayed answer contains source metadata or is explicitly withheld.
-- Low-confidence answers create review work rather than a final conclusion.
+- An answer is released automatically only when output validation passes and
+  confidence meets the current threshold. Cached answers use the same checks.
+  Missing or failed validation sends the draft to review.
 - Upload, query, and review actions produce immutable audit events.
 - Automated tests cover tenant isolation, file validation, and approval flow.
+
+## Review access
+
+Apply the versioned Supabase migrations before deploying the review API.
+Provision each account in `organization_members` using its Supabase Auth user ID,
+one current organization, and the role `member` or `reviewer`. Only trusted
+operators provision memberships. New review items take their organization from
+the requester at submission. A reviewer can decide another user's items in that
+organization. Moving an account does not move its existing review items.
+
+Existing queue rows with an unknown organization stay hidden from reviewers.
+An operator can assign their historical organization after verifying provenance.
+Requester status polling remains scoped to the original user. Pending and rejected
+items withhold the draft, and an override releases only the corrected answer.

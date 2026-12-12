@@ -18,8 +18,8 @@ async def query_documents(
 ) -> QueryResponse:
     """Run a grounded RAG query.
 
-    Returns 200 with an answer when confidence clears the gate, or 202 when
-    the draft answer has been routed to the human review queue. Rate-limited
+    Returns 200 when validation passes and confidence meets the threshold.
+    Otherwise returns 202 while the draft awaits human review. Rate-limited
     per user because every call burns Azure OpenAI tokens.
     """
     result: QueryResult = await run_query(

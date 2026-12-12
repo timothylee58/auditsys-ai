@@ -31,7 +31,7 @@ def _make_chain_mock(response_data=None, response_count=None):
     mock.execute = AsyncMock(return_value=execute_response)
 
     for method in (
-        "table", "select", "insert", "update", "delete",
+        "table", "rpc", "select", "insert", "update", "delete",
         "eq", "neq", "gte", "lte", "gt", "lt",
         "order", "range", "limit", "single",
     ):
@@ -105,7 +105,7 @@ async def test_get_pending_reviews_empty():
 @pytest.mark.asyncio
 async def test_get_review_item_found():
     row = _sample_review_row("item-1")
-    chain = _make_chain_mock(response_data=row)
+    chain = _make_chain_mock(response_data=[row])
 
     with patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)):
         result = await review_service.get_review_item("item-1", "reviewer-1")
@@ -125,117 +125,24 @@ async def test_get_review_item_not_found():
     assert result is None
 
 
-# -- Tests: approve_review_item -------------------------------------------------
-
-
 @pytest.mark.asyncio
-async def test_approve_review_item_success():
-    approved_row = _sample_review_row("item-1", status="approved")
-    approved_row["reviewer_id"] = "reviewer-1"
-    approved_row["reviewer_action"] = "approve"
-    chain = _make_chain_mock(response_data=[approved_row])
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        patch("app.services.review_service._log_review_action", new_callable=AsyncMock),
-    ):
-        result = await review_service.approve_review_item("item-1", "reviewer-1")
-
-    assert isinstance(result, ReviewItem)
-    assert result.status == "approved"
-    chain.update.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_approve_review_item_already_reviewed():
-    chain = _make_chain_mock(response_data=[])  # empty = not found/already reviewed
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        pytest.raises(ValueError, match="not found or already reviewed"),
-    ):
-        await review_service.approve_review_item("item-1", "reviewer-1")
-
-
-# -- Tests: reject_review_item --------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_reject_review_item_success():
-    rejected_row = _sample_review_row("item-1", status="rejected")
-    rejected_row["reviewer_id"] = "reviewer-1"
-    rejected_row["reviewer_action"] = "reject"
-    rejected_row["reviewer_notes"] = "Inaccurate information"
-    chain = _make_chain_mock(response_data=[rejected_row])
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        patch("app.services.review_service._log_review_action", new_callable=AsyncMock),
-    ):
-        result = await review_service.reject_review_item(
-            "item-1", "reviewer-1", "Inaccurate information"
-        )
-
-    assert isinstance(result, ReviewItem)
-    assert result.status == "rejected"
-    assert result.reviewer_notes == "Inaccurate information"
-
-
-@pytest.mark.asyncio
-async def test_reject_review_item_already_reviewed():
-    chain = _make_chain_mock(response_data=[])
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        pytest.raises(ValueError, match="not found or already reviewed"),
-    ):
-        await review_service.reject_review_item("item-1", "reviewer-1", "Bad answer")
-
-
-# -- Tests: override_review_item ------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_override_review_item_success():
-    overridden_row = _sample_review_row("item-1", status="overridden")
-    overridden_row["reviewer_id"] = "reviewer-1"
-    overridden_row["reviewer_action"] = "override"
-    overridden_row["override_answer"] = "The corrected answer is..."
-    overridden_row["reviewer_notes"] = "Fixed citation"
-    chain = _make_chain_mock(response_data=[overridden_row])
-
-    request = ReviewOverrideRequest(
-        corrected_answer="The corrected answer is...",
-        notes="Fixed citation",
-    )
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        patch("app.services.review_service._log_review_action", new_callable=AsyncMock),
-    ):
-        result = await review_service.override_review_item(
-            "item-1", "reviewer-1", request
-        )
-
-    assert isinstance(result, ReviewItem)
-    assert result.status == "overridden"
-    assert result.override_answer == "The corrected answer is..."
-
-
-@pytest.mark.asyncio
-async def test_override_review_item_already_reviewed():
-    chain = _make_chain_mock(response_data=[])
-
-    request = ReviewOverrideRequest(
-        corrected_answer="Some corrected answer here",
-        notes="Fixing it",
-    )
-
-    with (
-        patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)),
-        pytest.raises(ValueError, match="not found or already reviewed"),
-    ):
-        await review_service.override_review_item("item-1", "reviewer-1", request)
+@pytest.mark.parametrize("decision", ["approve", "reject", "override"])
+async def test_decision_uses_authenticated_actor(decision):
+    chain = _make_chain_mock(response_data=[_sample_review_row()])
+    with patch("app.services.review_service.get_async_supabase", new=AsyncMock(return_value=chain)):
+        if decision == "approve":
+            await review_service.approve_review_item("item-1", "reviewer-1")
+        elif decision == "reject":
+            await review_service.reject_review_item("item-1", "reviewer-1", "Incorrect")
+        else:
+            await review_service.override_review_item(
+                "item-1", "reviewer-1", ReviewOverrideRequest(corrected_answer="Corrected answer")
+            )
+    chain.rpc.assert_called_once_with("decide_review_item", {
+        "actor": "reviewer-1", "item": "item-1", "decision": decision,
+        "notes": "Incorrect" if decision == "reject" else None,
+        "corrected_answer": "Corrected answer" if decision == "override" else None,
+    })
 
 
 # -- Tests: get_query_status -----------------------------------------------------

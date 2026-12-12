@@ -10,6 +10,7 @@ import type { ReviewItem, ReviewItemPage } from "@/types/audit";
 export function useReviewQueue() {
   const [items, setItems] = useState<ReviewItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchQueue = useCallback(
     () => apiGet<ReviewItemPage>("/review-queue?status=pending"),
@@ -20,6 +21,10 @@ export function useReviewQueue() {
     setIsLoading(true);
     try {
       setItems((await fetchQueue()).items);
+      setError(null);
+    } catch (err) {
+      setItems([]);
+      setError(err instanceof Error ? err.message : "Unable to load the review queue.");
     } finally {
       setIsLoading(false);
     }
@@ -33,10 +38,14 @@ export function useReviewQueue() {
       (page) => {
         if (cancelled) return;
         setItems(page.items);
+        setError(null);
         setIsLoading(false);
       },
-      () => {
-        if (!cancelled) setIsLoading(false);
+      (err) => {
+        if (cancelled) return;
+        setItems([]);
+        setError(err instanceof Error ? err.message : "Unable to load the review queue.");
+        setIsLoading(false);
       }
     );
     return () => {
@@ -62,5 +71,5 @@ export function useReviewQueue() {
     setItems((prev) => prev.filter((item) => item.id !== id));
   }
 
-  return { items, isLoading, refresh, approve, reject, override };
+  return { items, isLoading, error, refresh, approve, reject, override };
 }

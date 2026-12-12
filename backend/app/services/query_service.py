@@ -6,12 +6,13 @@ from loguru import logger
 from app.agents.rag_agent import PROMPT_VERSION, run_agent
 from app.core.redis_client import get_cached_answer, set_cached_answer
 from app.core.settings import settings
+from app.guardrails.confidence_gate import confidence_gate
 from app.services import audit_service, review_service
 
 
 @dataclass
 class QueryResult:
-    answer: str
+    answer: str | None
     confidence: float
     sources: list[dict]
     flagged_for_review: bool
@@ -41,25 +42,28 @@ async def run_query(
     if cached is not None:
         logger.info("query_cache_hit session_id={}", session_id)
         answer, citations, confidence = cached["answer"], cached["citations"], cached["confidence"]
-        validation_passed = cached.get("validation_passed", True)
+        validation_passed = cached.get("validation_passed") is True
         validation_errors = cached.get("validation_errors", [])
         pii_detected = cached.get("pii_detected", False)
-        passes_gate = True
     else:
         result = await run_agent(question, user_id=user_id)
         answer = result.get("answer", "")
         citations = result.get("citations", [])
         confidence = float(result.get("confidence_score", 0.0))
-        validation_passed = result.get("validation_passed", True)
+        validation_passed = result.get("validation_passed") is True
         validation_errors = result.get("validation_errors", [])
         pii_detected = result.get("pii_detected", False)
-        passes_gate = result.get("passes_confidence_gate", confidence >= settings.confidence_threshold)
 
+    # Apply both checks at release time, including to entries cached by older releases.
+    passes_gate = validation_passed and confidence_gate(confidence, settings.confidence_threshold)
     review_item_id: str | None = None
     status = "answered"
 
     if not passes_gate:
-        logger.warning("low confidence query flagged session_id={} confidence={:.2f}", session_id, confidence)
+        logger.info(
+            "query routed to review session_id={} confidence={:.2f} validation_passed={}",
+            session_id, confidence, validation_passed,
+        )
         review_item = await review_service.create_review_item(
             session_id=session_id,
             user_id=user_id,
@@ -100,7 +104,7 @@ async def run_query(
     )
 
     return QueryResult(
-        answer=answer,
+        answer=answer if status == "answered" else None,
         confidence=confidence,
         sources=citations,
         flagged_for_review=not passes_gate,

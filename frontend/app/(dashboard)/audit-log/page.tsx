@@ -1,22 +1,24 @@
-import { apiGet } from "@/lib/api";
+"use client";
+
+import { useDashboardResource } from "@/hooks/useDashboardResource";
 import type { AuditLogPage } from "@/types/audit";
 
-export const dynamic = "force-dynamic";
-
-export default async function AuditLogPage() {
-  const { entries } = await apiGet<AuditLogPage>("/audit-log");
+export default function AuditLogPage() {
+  const { data, error } = useDashboardResource<AuditLogPage>("/audit-log");
 
   return (
     <section>
       <p className="text-xs uppercase tracking-[0.24em] text-accent">Chain of custody</p>
       <h2 className="mt-2 font-display text-5xl font-bold">Audit Log</h2>
       <div className="mt-8 space-y-3">
-        {entries.length === 0 && (
+        {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
+        {!error && !data && <p role="status" className="text-sm text-zinc-400">Loading audit log…</p>}
+        {data?.entries.length === 0 && (
           <p className="rounded-md border border-line bg-panel/50 p-6 text-sm text-zinc-400">
             No queries have been logged yet.
           </p>
         )}
-        {entries.map((entry) => (
+        {data?.entries.map((entry) => (
           <article key={entry.id} className="rounded-md border border-line bg-panel p-4">
             <div className="flex items-center justify-between">
               <p className="text-sm text-zinc-300">

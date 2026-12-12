@@ -12,6 +12,10 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Presidio loads this model when validating answers. Install it while building
+# so the unprivileged API can validate its first request offline.
+RUN PIP_NO_CACHE_DIR=1 python -m spacy download en_core_web_lg
+
 COPY . .
 
 # Run as an unprivileged user — the app only needs to bind 8000.

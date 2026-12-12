@@ -30,6 +30,27 @@ jobs:
       - run: pip install -e ./backend[dev]
       - run: ruff check backend
       - run: pytest backend/app/tests
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.122.1
+      - name: Exercise the review boundary with two signed-in users
+        run: |
+          supabase start -x studio,imgproxy,realtime,edge-runtime,logflare,vector,supavisor,postgres-meta,inbucket
+          set -a
+          eval "$(supabase status -o env)"
+          AUDITSYS_REVIEW_INTEGRATION=1 PYTHONPATH=backend pytest backend/tests/test_review_boundary.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Test login and dashboard navigation in Chromium
+        run: |
+          npm ci
+          pip install playwright==1.66.0
+          python -m playwright install --with-deps --only-shell chromium
+          set -a
+          eval "$(supabase status -o env)"
+          AUDITSYS_DASHBOARD_INTEGRATION=1 pytest backend/tests/test_dashboard_session.py
 
   # Supply-chain guard: fail the build on known vulnerabilities so new
   # CVEs surface here instead of in production.

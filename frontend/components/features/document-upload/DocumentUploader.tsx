@@ -1,13 +1,11 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { apiUpload } from "@/lib/api";
 
-export function DocumentUploader() {
+export function DocumentUploader({ onUploaded }: { onUploaded: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const router = useRouter();
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,7 +17,7 @@ export function DocumentUploader() {
     setError(null);
     try {
       await apiUpload("/documents/upload", file);
-      router.refresh();
+      onUploaded();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed");
     } finally {

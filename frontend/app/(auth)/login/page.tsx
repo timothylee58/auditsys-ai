@@ -31,8 +31,7 @@ export default function LoginPage() {
       setError(signInError.message);
       return;
     }
-    router.push("/query");
-    router.refresh();
+    router.replace("/");
   }
 
   return (

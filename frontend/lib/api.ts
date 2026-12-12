@@ -43,9 +43,10 @@ async function raiseForStatus(response: Response): Promise<never> {
   throw new ApiError(detail, response.status);
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
+export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     headers: await authHeaders(),
+    signal,
     cache: "no-store"
   });
 

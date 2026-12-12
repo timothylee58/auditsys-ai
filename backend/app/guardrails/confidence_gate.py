@@ -3,7 +3,7 @@ AuditSys AI — Confidence Gate
 ==============================
 Scores answer quality based on retrieval evidence.
 Used by rag_agent.py's synthesise_answer node to compute confidence_score,
-and by run_agent to decide HITL routing against CONFIDENCE_THRESHOLD.
+and by the query service alongside output validation to decide review routing.
 
 Score components (weighted average):
   1. Retrieval similarity  (40%) — mean cosine similarity of top chunks
@@ -96,5 +96,5 @@ def _score_completeness(answer: str) -> float:
 
 
 def confidence_gate(score: float, threshold: float) -> bool:
-    """Return True if score meets threshold (answer can be shown), False if HITL needed."""
+    """Return whether the score meets the confidence threshold."""
     return score >= threshold

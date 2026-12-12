@@ -388,7 +388,7 @@ async def list_documents(*, user_id: str, page: int = 1, page_size: int = 25) ->
     result = await (
         client.table("documents")
         .select("*", count="exact")
-        .eq("user_id", user_id)
+        .eq("uploaded_by", user_id)
         .neq("status", "deleted")
         .order("created_at", desc=True)
         .range(start, end)

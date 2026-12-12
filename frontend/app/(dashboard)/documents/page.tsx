@@ -1,12 +1,12 @@
+"use client";
+
 import { DocumentTable } from "@/components/features/document-upload/document-table";
 import { DocumentUploader } from "@/components/features/document-upload/DocumentUploader";
-import { apiGet } from "@/lib/api";
+import { useDashboardResource } from "@/hooks/useDashboardResource";
 import type { DocumentPage } from "@/types/audit";
 
-export const dynamic = "force-dynamic";
-
-export default async function DocumentsPage() {
-  const { documents } = await apiGet<DocumentPage>("/documents");
+export default function DocumentsPage() {
+  const { data, error, reload } = useDashboardResource<DocumentPage>("/documents");
 
   return (
     <section>
@@ -17,10 +17,12 @@ export default async function DocumentsPage() {
         </div>
       </div>
       <div className="mt-6">
-        <DocumentUploader />
+        <DocumentUploader onUploaded={reload} />
       </div>
       <div className="mt-6">
-        <DocumentTable documents={documents} />
+        {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
+        {!error && !data && <p role="status" className="text-sm text-zinc-400">Loading documents…</p>}
+        {data && <DocumentTable documents={data.documents} />}
       </div>
     </section>
   );

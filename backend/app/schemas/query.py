@@ -7,7 +7,7 @@ class QueryRequest(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    answer: str
+    answer: str | None
     citations: list[dict]
     confidence_score: float
     trace_id: str

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { API_BASE_URL, authHeaders } from "@/lib/api";
 
 export interface QueryResult {
-  answer: string;
+  answer: string | null;
   citations: Array<{ document_id?: string; page_number?: number; similarity?: number }>;
   confidence_score: number;
   trace_id: string;
